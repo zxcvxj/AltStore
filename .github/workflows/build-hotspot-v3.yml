@@ -29,6 +29,33 @@ jobs:
           xcodebuild -showsdks
           git submodule status --recursive
           cat Dependencies/idevice/swift/Package.swift
+      - name: Compatibility for Xcode 26.6 corecrypto warning
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Xcode 26.6 diagnoses an existing int8_t negation in the pinned
+          # corecrypto source. Scope the exception to that one statement.
+          # No arithmetic, key material, signing behavior, or global warnings change.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("Dependencies/AltSign/Dependencies/corecrypto/ccec448/src/cced448_scalar_mult.c")
+          lines = path.read_text().splitlines(keepends=True)
+          idx = 371
+          if lines[idx].strip() != "ssw = -ssw;":
+              raise SystemExit("Unexpected pinned corecrypto source; refusing compatibility edit")
+          lines[idx:idx+1] = [
+              '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
+              '#pragma clang diagnostic push\n',
+              '#pragma clang diagnostic ignored "-Wimplicit-int-conversion-on-negation"\n',
+              '#endif\n',
+              lines[idx],
+              '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
+              '#pragma clang diagnostic pop\n',
+              '#endif\n',
+          ]
+          path.write_text("".join(lines))
+          print("Applied narrow compiler compatibility exception")
+          PY
       - name: Build AltStore Classic without provisioning
         shell: bash
         run: |
