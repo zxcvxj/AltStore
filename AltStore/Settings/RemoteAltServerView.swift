@@ -39,6 +39,8 @@ struct RemoteAltServerView: View
 
     @AppStorage("AltStoreExperimentalHotspot")
     private var hotspotEnabled = false
+    @AppStorage("AltStoreExperimentalClassicProfiles")
+    private var classicProfiles = true
     @State private var hasClassicPairing = Keychain.shared.hotspotPairingFile != nil
     @State private var importingClassicPairing = false
     @State private var isTestingHotspot = false
@@ -67,7 +69,7 @@ struct RemoteAltServerView: View
                 }
             } footer: {
                 if hotspotEnabled {
-                    Text("Use Test Hotspot Connection to verify pairing and the complete RSD tunnel before refreshing.")
+                    Text("Use Test Hotspot Connection to verify the selected authenticated provisioning service before refreshing.")
                 } else {
                     Text(isConnected ? "The remote AltServer is ready to sideload apps." : "Turn on Wi-Fi and LocalDevVPN to connect.")
                 }
@@ -78,6 +80,9 @@ struct RemoteAltServerView: View
                 Toggle("Personal Hotspot (Experimental)", isOn: $hotspotEnabled)
                     .disabled((!hasClassicPairing && !hotspotEnabled) || isTestingHotspot)
                     .onChange(of: hotspotEnabled) { _, _ in hotspotResult = nil }
+                Toggle("Direct Classic profile service", isOn: $classicProfiles)
+                    .disabled(!hasClassicPairing || isTestingHotspot)
+                    .onChange(of: classicProfiles) { _, _ in hotspotResult = nil; hotspotStage = "" }
                 SwiftUI.Button(hasClassicPairing ? "Replace Classic Pairing File" : "Import Classic Pairing File") {
                     importingClassicPairing = true
                 }
@@ -114,7 +119,7 @@ struct RemoteAltServerView: View
             } header: {
                 Text("Connection Mode")
             } footer: {
-                Text("Import a computer-generated Lockdown pairing file, then turn on Personal Hotspot and Allow Others to Join. Your existing Remote Pairing record is retained separately. Turn this option off to return to LocalDevVPN. This is an experimental build, not an official release.")
+                Text("Import a computer-generated Lockdown pairing file, then turn on Personal Hotspot and Allow Others to Join. Your existing Remote Pairing record is retained separately. Turn Personal Hotspot off to return to LocalDevVPN. The direct Classic profile service avoids RSD for profile operations; switch it off to use the previous RSD profile route. This is an experimental build, not an official release.")
             }
             
             if let availableServers
@@ -337,7 +342,9 @@ private extension RemoteAltServerView
         do {
             let client = try OnDeviceClient(pairingFile: data, hotspot: true)
             try await client.validateConnection(verifyProfiles: true)
-            hotspotResult = "Success: authenticated Classic pairing, RSD tunnel and provisioning profile read."
+            hotspotResult = classicProfiles
+                ? "Success: authenticated Classic pairing and direct profile service read."
+                : "Success: authenticated Classic pairing, RSD tunnel and provisioning profile read."
         } catch {
             hotspotResult = error.localizedDescription
         }
