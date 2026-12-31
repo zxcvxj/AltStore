@@ -43,6 +43,8 @@ struct RemoteAltServerView: View
     @State private var importingClassicPairing = false
     @State private var isTestingHotspot = false
     @State private var hotspotResult: String?
+    @AppStorage("AltStoreExperimentalHotspotLastStage")
+    private var hotspotStage = ""
     
     @Environment(\.dismiss)
     private var dismiss
@@ -95,12 +97,19 @@ struct RemoteAltServerView: View
                         Keychain.shared.hotspotPairingFile = nil
                         hasClassicPairing = false
                         hotspotResult = nil
+                        hotspotStage = ""
                     }
                     .disabled(isTestingHotspot)
                 }
                 if let hotspotResult {
                     Text(hotspotResult).font(.footnote)
                         .textSelection(.enabled)
+                }
+                if !hotspotStage.isEmpty && hasClassicPairing {
+                    LabeledContent("Last hotspot stage") {
+                        Text(hotspotStage).font(.footnote)
+                            .textSelection(.enabled)
+                    }
                 }
             } header: {
                 Text("Connection Mode")
@@ -315,6 +324,7 @@ private extension RemoteAltServerView
             throw NSError(domain: "AltStore.Hotspot", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not save the pairing file in the local keychain."])
         }
         hasClassicPairing = true
+        hotspotStage = ""
         hotspotResult = "Classic pairing imported."
     }
 
@@ -326,8 +336,8 @@ private extension RemoteAltServerView
         defer { isTestingHotspot = false }
         do {
             let client = try OnDeviceClient(pairingFile: data, hotspot: true)
-            try await client.validateConnection()
-            hotspotResult = "Success: authenticated Classic pairing and RSD tunnel."
+            try await client.validateConnection(verifyProfiles: true)
+            hotspotResult = "Success: authenticated Classic pairing, RSD tunnel and provisioning profile read."
         } catch {
             hotspotResult = error.localizedDescription
         }
@@ -339,6 +349,7 @@ private extension RemoteAltServerView
         Keychain.shared.devicePairingFile = nil
         hotspotEnabled = false
         Keychain.shared.hotspotPairingFile = nil
+        hotspotStage = ""
         AppManager.shared.deleteEmbeddedPairingFile()
         
         UserDefaults.shared.preferredAnisetteServerURL = nil
