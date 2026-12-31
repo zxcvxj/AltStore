@@ -150,8 +150,10 @@ extension AppManager
 
     func makeOnDeviceClient() throws -> OnDeviceClient
     {
-        guard let pairingFile = Keychain.shared.devicePairingFile else { throw OperationError.missingPairingFile() }
-        return try OnDeviceClient(pairingFile: pairingFile)
+        let hotspot = OnDeviceClient.usesHotspot
+        let selectedPairing = hotspot ? Keychain.shared.hotspotPairingFile : Keychain.shared.devicePairingFile
+        guard let pairingFile = selectedPairing else { throw OperationError.missingPairingFile() }
+        return try OnDeviceClient(pairingFile: pairingFile, hotspot: hotspot)
     }
     
     @available(iOS 27, *)
@@ -315,8 +317,8 @@ extension AppManager
             Task<Void, Never> {
                 do
                 {
-                    let _ = try AppManager.shared.makeOnDeviceClient()
-                    guard await OnDeviceClient.isReachable() else { throw OperationError.vpnNotConnected() }
+                    let client = try AppManager.shared.makeOnDeviceClient()
+                    try await client.validateConnection()
                 }
                 catch { context.error = error }
                 operation.finish()
