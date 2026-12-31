@@ -34,28 +34,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Xcode 26.6 diagnoses an existing int8_t negation in the pinned
-          # corecrypto source. Scope the exception to that one statement.
-          # No arithmetic, key material, signing behavior, or global warnings change.
+          # Xcode 26.6 diagnoses existing int8_t negations in the pinned
+          # corecrypto Ed448 and Ed25519 scalar multiplication sources.
+          # Preserve both the original arithmetic and the compiler diagnostic;
+          # downgrade this diagnostic at the two known statements only.
           python3 - <<'PY'
           from pathlib import Path
-          path = Path("Dependencies/AltSign/Dependencies/corecrypto/ccec448/src/cced448_scalar_mult.c")
-          lines = path.read_text().splitlines(keepends=True)
-          idx = 371
-          if lines[idx].strip() != "ssw = -ssw;":
-              raise SystemExit("Unexpected pinned corecrypto source; refusing compatibility edit")
-          lines[idx:idx+1] = [
-              '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
-              '#pragma clang diagnostic push\n',
-              '#pragma clang diagnostic ignored "-Wimplicit-int-conversion-on-negation"\n',
-              '#endif\n',
-              lines[idx],
-              '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
-              '#pragma clang diagnostic pop\n',
-              '#endif\n',
-          ]
-          path.write_text("".join(lines))
-          print("Applied narrow compiler compatibility exception")
+          root = Path("Dependencies/AltSign/Dependencies/corecrypto")
+          sites = {
+              "ccec448/src/cced448_scalar_mult.c": 372,
+              "ccec25519/src/cced25519_scalar_mult.c": 246,
+          }
+          for name, line_no in sites.items():
+              path = root / name
+              lines = path.read_text().splitlines(keepends=True)
+              idx = line_no - 1
+              if lines[idx].strip() != "ssw = -ssw;":
+                  raise SystemExit(f"Unexpected pinned source: {name}:{line_no}")
+              lines[idx:idx+1] = [
+                  '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
+                  '#pragma clang diagnostic push\n',
+                  '#pragma clang diagnostic warning "-Wimplicit-int-conversion-on-negation"\n',
+                  '#endif\n',
+                  lines[idx],
+                  '#if defined(__clang__) && __has_warning("-Wimplicit-int-conversion-on-negation")\n',
+                  '#pragma clang diagnostic pop\n',
+                  '#endif\n',
+              ]
+              path.write_text("".join(lines))
+              print(f"Applied narrow compiler compatibility exception: {name}:{line_no}")
           PY
       - name: Build AltStore Classic without provisioning
         shell: bash
