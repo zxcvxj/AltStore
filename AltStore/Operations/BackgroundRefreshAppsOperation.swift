@@ -119,7 +119,8 @@ class BackgroundRefreshAppsOperation: ResultOperation<[String: Result<InstalledA
                         Logger.sideload.notice("Skipping refreshing running apps: \(self.runningApplications, privacy: .public)")
                     }
                     
-                    let group = AppManager.shared.refresh(filteredApps, presentingViewController: nil)
+                    // Install handlers before starting the group, including the no-op case.
+                    let group = RefreshGroup()
                     group.beginInstallationHandler = { (installedApp) in
                         guard installedApp.bundleIdentifier == StoreApp.altstoreAppID else { return }
                         
@@ -147,6 +148,7 @@ class BackgroundRefreshAppsOperation: ResultOperation<[String: Result<InstalledA
                     }
                     
                     self.progress.addChild(group.progress, withPendingUnitCount: 1)
+                    AppManager.shared.refresh(filteredApps, presentingViewController: nil, group: group, completesEmptyGroup: true)
                 }
             }
         }
