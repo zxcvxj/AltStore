@@ -41,9 +41,12 @@ struct RemoteAltServerView: View
     private var hotspotEnabled = false
     @AppStorage("AltStoreExperimentalClassicProfiles")
     private var classicProfiles = true
+    @AppStorage("AltStoreExperimentalClassicApps")
+    private var classicApps = true
     @State private var hasClassicPairing = Keychain.shared.hotspotPairingFile != nil
     @State private var importingClassicPairing = false
     @State private var isTestingHotspot = false
+    @State private var isTestingAppServices = false
     @State private var hotspotResult: String?
     @AppStorage("AltStoreExperimentalHotspotLastStage")
     private var hotspotStage = ""
@@ -83,6 +86,9 @@ struct RemoteAltServerView: View
                 Toggle("Direct Classic profile service", isOn: $classicProfiles)
                     .disabled(!hasClassicPairing || isTestingHotspot)
                     .onChange(of: classicProfiles) { _, _ in hotspotResult = nil; hotspotStage = "" }
+                Toggle("Direct Classic app services", isOn: $classicApps)
+                    .disabled(!hasClassicPairing || isTestingHotspot)
+                    .onChange(of: classicApps) { _, _ in hotspotResult = nil; hotspotStage = "" }
                 SwiftUI.Button(hasClassicPairing ? "Replace Classic Pairing File" : "Import Classic Pairing File") {
                     importingClassicPairing = true
                 }
@@ -93,7 +99,16 @@ struct RemoteAltServerView: View
                     } label: {
                         HStack {
                             Text("Test Hotspot Connection")
-                            if isTestingHotspot { Spacer(); ProgressView() }
+                            if isTestingHotspot && !isTestingAppServices { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(isTestingHotspot)
+                    SwiftUI.Button {
+                        Task { await testHotspot(appServices: true) }
+                    } label: {
+                        HStack {
+                            Text("Test Hotspot App Services")
+                            if isTestingAppServices { Spacer(); ProgressView() }
                         }
                     }
                     .disabled(isTestingHotspot)
@@ -119,7 +134,7 @@ struct RemoteAltServerView: View
             } header: {
                 Text("Connection Mode")
             } footer: {
-                Text("Import a computer-generated Lockdown pairing file, then turn on Personal Hotspot and Allow Others to Join. Your existing Remote Pairing record is retained separately. Turn Personal Hotspot off to return to LocalDevVPN. The direct Classic profile service avoids RSD for profile operations; switch it off to use the previous RSD profile route. This is an experimental build, not an official release.")
+                Text("Import a computer-generated Lockdown pairing file, then turn on Personal Hotspot and Allow Others to Join. Your existing Remote Pairing record is retained separately. Turn Personal Hotspot off to return to LocalDevVPN. The direct Classic profile service avoids RSD for profile operations. The direct Classic app services avoid RSD for app transfer, installation and removal. Switch either off to use its previous RSD route. This is an experimental build, not an official release.")
             }
             
             if let availableServers
@@ -333,18 +348,26 @@ private extension RemoteAltServerView
         hotspotResult = "Classic pairing imported."
     }
 
-    func testHotspot() async
+    func testHotspot(appServices: Bool = false) async
     {
         guard let data = Keychain.shared.hotspotPairingFile else { return }
         isTestingHotspot = true
+        isTestingAppServices = appServices
         hotspotResult = nil
-        defer { isTestingHotspot = false }
+        defer { isTestingHotspot = false; isTestingAppServices = false }
         do {
             let client = try OnDeviceClient(pairingFile: data, hotspot: true)
-            try await client.validateConnection(verifyProfiles: true)
-            hotspotResult = classicProfiles
-                ? "Success: authenticated Classic pairing and direct profile service read."
-                : "Success: authenticated Classic pairing, RSD tunnel and provisioning profile read."
+            if appServices {
+                try await client.validateAppServices()
+                hotspotResult = classicApps
+                    ? "Success: direct Classic AFC read and installation proxy connection."
+                    : "Success: RSD AFC read and installation proxy connection."
+            } else {
+                try await client.validateConnection(verifyProfiles: true)
+                hotspotResult = classicProfiles
+                    ? "Success: authenticated Classic pairing and direct profile service read."
+                    : "Success: authenticated Classic pairing, RSD tunnel and provisioning profile read."
+            }
         } catch {
             hotspotResult = error.localizedDescription
         }
