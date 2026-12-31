@@ -1,0 +1,83 @@
+name: AltStore Classic Hotspot V3
+on:
+  workflow_dispatch:
+  push:
+    branches: ["compat/hotspot-v3-2.3.5"]
+    paths:
+      - ".github/workflows/build-hotspot-v3.yml"
+      - "AltStore/**"
+      - "AltStoreCore/**"
+      - "AltStore.xcodeproj/**"
+permissions:
+  contents: read
+concurrency:
+  group: hotspot-v3-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Report build environment
+        run: |
+          set -e
+          xcodebuild -version
+          xcodebuild -showsdks
+          git submodule status --recursive
+          cat Dependencies/idevice/swift/Package.swift
+      - name: Build AltStore Classic without provisioning
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace AltStore.xcworkspace -scheme AltStore \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/AltStoreDerived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=81 ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+      - name: Package re-signable IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/AltStoreDerived/Build/Products/Release-iphoneos/AltStore.app"
+          test -d "$app"
+          test -f "$app/AltStore"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = com.rileytestut.AltStore
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")" = 2.3.5
+          mkdir -p "$RUNNER_TEMP/package/Payload" dist
+          ditto "$app" "$RUNNER_TEMP/package/Payload/AltStore.app"
+          app="$RUNNER_TEMP/package/Payload/AltStore.app"
+          # Ad-hoc signatures preserve the original requested entitlements for a sideloading
+          # tool to replace. No Apple signing credentials or provisioning files are used.
+          while IFS= read -r -d '' object; do
+            codesign --force --sign - "$object"
+          done < <(find "$app" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0)
+          while IFS= read -r -d '' extension; do
+            codesign --force --sign - --entitlements AltWidget/AltWidgetExtension.entitlements "$extension"
+          done < <(find "$app" -name '*.appex' -print0)
+          codesign --force --sign - --entitlements AltStore/AltStore.entitlements "$app"
+          (cd "$RUNNER_TEMP/package" && zip -qry "$GITHUB_WORKSPACE/dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa" Payload)
+          unzip -tq dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa
+          unzip -Z1 dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa > "$RUNNER_TEMP/ipa-files.txt"
+          grep -Fxq "Payload/AltStore.app/AltStore" "$RUNNER_TEMP/ipa-files.txt"
+          shasum -a 256 dist/*.ipa | tee dist/SHA256SUMS.txt
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltStore-2.3.5-Hotspot-V3
+          path: dist/
+          if-no-files-found: error
+      - name: Upload build log
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Hotspot-V3-build-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
