@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 import AltStoreCore
 
@@ -35,6 +36,13 @@ struct RemoteAltServerView: View
 
     @State
     private var isShowingClearConfirmation = false
+
+    @AppStorage("AltStoreExperimentalHotspot")
+    private var hotspotEnabled = false
+    @State private var hasClassicPairing = Keychain.shared.hotspotPairingFile != nil
+    @State private var importingClassicPairing = false
+    @State private var isTestingHotspot = false
+    @State private var hotspotResult: String?
     
     @Environment(\.dismiss)
     private var dismiss
@@ -46,7 +54,9 @@ struct RemoteAltServerView: View
             Section {
                 LabeledContent("Status") {
                     HStack {
-                        Text(isConnected ? "Connected" : "Not Connected")
+                        Text(hotspotEnabled
+                             ? (isConnected ? "Local interface ready" : "No local interface")
+                             : (isConnected ? "Connected" : "Not Connected"))
                         Image(systemName: "circle.fill")
                             .font(.caption)
                             .foregroundStyle(isConnected ? Color.green : Color.red)
@@ -54,9 +64,49 @@ struct RemoteAltServerView: View
                     }
                 }
             } footer: {
-                Text(isConnected ? "The remote AltServer is ready to sideload apps." : "Turn on Wi-Fi and LocalDevVPN to connect.")
+                if hotspotEnabled {
+                    Text("Use Test Hotspot Connection to verify pairing and the complete RSD tunnel before refreshing.")
+                } else {
+                    Text(isConnected ? "The remote AltServer is ready to sideload apps." : "Turn on Wi-Fi and LocalDevVPN to connect.")
+                }
             }
             .listSectionSpacing(10) // Visually differentiates sections of different types.
+
+            Section {
+                Toggle("Personal Hotspot (Experimental)", isOn: $hotspotEnabled)
+                    .disabled((!hasClassicPairing && !hotspotEnabled) || isTestingHotspot)
+                    .onChange(of: hotspotEnabled) { _, _ in hotspotResult = nil }
+                SwiftUI.Button(hasClassicPairing ? "Replace Classic Pairing File" : "Import Classic Pairing File") {
+                    importingClassicPairing = true
+                }
+                .disabled(isTestingHotspot)
+                if hasClassicPairing {
+                    SwiftUI.Button {
+                        Task { await testHotspot() }
+                    } label: {
+                        HStack {
+                            Text("Test Hotspot Connection")
+                            if isTestingHotspot { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(isTestingHotspot)
+                    SwiftUI.Button("Remove Classic Pairing File", role: .destructive) {
+                        hotspotEnabled = false
+                        Keychain.shared.hotspotPairingFile = nil
+                        hasClassicPairing = false
+                        hotspotResult = nil
+                    }
+                    .disabled(isTestingHotspot)
+                }
+                if let hotspotResult {
+                    Text(hotspotResult).font(.footnote)
+                        .textSelection(.enabled)
+                }
+            } header: {
+                Text("Connection Mode")
+            } footer: {
+                Text("Import a computer-generated Lockdown pairing file, then turn on Personal Hotspot and Allow Others to Join. Your existing Remote Pairing record is retained separately. Turn this option off to return to LocalDevVPN. This is an experimental build, not an official release.")
+            }
             
             if let availableServers
             {
@@ -137,6 +187,14 @@ struct RemoteAltServerView: View
         .task { await loadServers() }
         .refreshable { await loadServers() }
         .task { await monitorConnection() }
+        .fileImporter(isPresented: $importingClassicPairing, allowedContentTypes: [.data, .propertyList], allowsMultipleSelection: false) { result in
+            do {
+                guard let url = try result.get().first else { return }
+                try importClassicPairing(url)
+            } catch {
+                hotspotResult = "Pairing import failed: \(error.localizedDescription)"
+            }
+        }
         .alert("Couldn't select server", isPresented: $isShowingError) {
             SwiftUI.Button("OK", role: .cancel) { }
         } message: { Text(errorMessage) }
@@ -241,10 +299,46 @@ private extension RemoteAltServerView
         }
     }
     
+    func importClassicPairing(_ url: URL) throws
+    {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard attributes.isRegularFile == true, let size = attributes.fileSize,
+              size > 0, size <= 1024 * 1024 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let data = try Data(contentsOf: url)
+        _ = try OnDeviceClient(pairingFile: data, hotspot: true)
+        Keychain.shared.hotspotPairingFile = data
+        guard Keychain.shared.hotspotPairingFile == data else {
+            throw NSError(domain: "AltStore.Hotspot", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not save the pairing file in the local keychain."])
+        }
+        hasClassicPairing = true
+        hotspotResult = "Classic pairing imported."
+    }
+
+    func testHotspot() async
+    {
+        guard let data = Keychain.shared.hotspotPairingFile else { return }
+        isTestingHotspot = true
+        hotspotResult = nil
+        defer { isTestingHotspot = false }
+        do {
+            let client = try OnDeviceClient(pairingFile: data, hotspot: true)
+            try await client.validateConnection()
+            hotspotResult = "Success: authenticated Classic pairing and RSD tunnel."
+        } catch {
+            hotspotResult = error.localizedDescription
+        }
+    }
+
     func clearRemoteAltServer()
     {
         UserDefaults.shared.prefersRemoteAltServer = false
         Keychain.shared.devicePairingFile = nil
+        hotspotEnabled = false
+        Keychain.shared.hotspotPairingFile = nil
         AppManager.shared.deleteEmbeddedPairingFile()
         
         UserDefaults.shared.preferredAnisetteServerURL = nil
