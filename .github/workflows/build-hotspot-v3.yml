@@ -1,4 +1,4 @@
-name: AltStore Classic Hotspot V4
+name: AltStore Classic Hotspot V5
 on:
   workflow_dispatch:
   push:
@@ -17,7 +17,7 @@ jobs:
   build:
     # Standard Intel pool avoids the current hosted arm64 capacity bottleneck.
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,6 +64,65 @@ jobs:
               path.write_text("".join(lines))
               print(f"Applied narrow compiler compatibility exception: {name}:{line_no}")
           PY
+      - name: Build pinned idevice with direct profile service constructor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Dependencies/idevice
+          git rev-parse HEAD
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path("ffi/src/misagent.rs")
+          source = path.read_text()
+          assert "pub struct MisagentClientHandle(pub MisagentClient);" in source
+          assert "altstore_misagent_from_device" not in source
+          # The handle already represents an authenticated service connection.
+          # Consume it exactly once; no changes to the underlying protocol or TLS.
+          source += r'''
+          /// Construct a provisioning client using a pre-established Classic service.
+          /// Consumes the socket handle on success. The caller supplies a non-null output.
+          #[unsafe(no_mangle)]
+          pub unsafe extern "C" fn altstore_misagent_from_device(
+              socket: *mut crate::IdeviceHandle,
+              client: *mut *mut MisagentClientHandle,
+          ) -> *mut IdeviceFfiError {
+              if socket.is_null() || client.is_null() {
+                  return ffi_err!(IdeviceError::FfiInvalidArg);
+              }
+              let device = unsafe { Box::from_raw(socket) };
+              let result = Box::new(MisagentClientHandle(MisagentClient::new(device.0)));
+              unsafe { *client = Box::into_raw(result) };
+              null_mut()
+          }
+          '''
+          path.write_text(source)
+          manifest = Path("swift/Package.swift")
+          package = manifest.read_text()
+          if 'path: "IDevice.xcframework"' not in package:
+              package, count = re.subn(
+                  r'\.binaryTarget\(\s*name:\s*"IDevice",\s*url:\s*"[^"]+",\s*checksum:\s*"[^"]+"\s*\)',
+                  '.binaryTarget(name: "IDevice", path: "IDevice.xcframework")',
+                  package,
+              )
+              assert count == 1, "Unexpected pinned Swift package manifest"
+              manifest.write_text(package)
+          PY
+          rustup target add aarch64-apple-ios
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/idevice-target"
+          (
+            cd ffi
+            BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            cargo build --locked --release --target aarch64-apple-ios --features obfuscate
+          ) 2>&1 | tee "$RUNNER_TEMP/idevice-build.log"
+          test -f "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libidevice_ffi.a"
+          grep -q "altstore_misagent_from_device" ffi/idevice.h
+          cp ffi/idevice.h swift/include/idevice.h
+          rm -rf swift/IDevice.xcframework
+          xcodebuild -create-xcframework \
+            -library "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libidevice_ffi.a" \
+            -headers swift/include -output swift/IDevice.xcframework
       - name: Build AltStore Classic without provisioning
         shell: bash
         run: |
@@ -72,7 +131,7 @@ jobs:
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/AltStoreDerived" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION=82 ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION=83 ENABLE_USER_SCRIPT_SANDBOXING=NO \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
       - name: Package re-signable IPA
         shell: bash
@@ -98,21 +157,23 @@ jobs:
             codesign --force --sign - --entitlements AltWidget/AltWidgetExtension.entitlements "$extension"
           done < <(find "$app" -name '*.appex' -print0)
           codesign --force --sign - --entitlements AltStore/AltStore.entitlements "$app"
-          (cd "$RUNNER_TEMP/package" && zip -qry "$GITHUB_WORKSPACE/dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa" Payload)
-          unzip -tq dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa
-          unzip -Z1 dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa > "$RUNNER_TEMP/ipa-files.txt"
+          (cd "$RUNNER_TEMP/package" && zip -qry "$GITHUB_WORKSPACE/dist/AltStore-2.3.5-Hotspot-V5-unsigned.ipa" Payload)
+          unzip -tq dist/AltStore-2.3.5-Hotspot-V5-unsigned.ipa
+          unzip -Z1 dist/AltStore-2.3.5-Hotspot-V5-unsigned.ipa > "$RUNNER_TEMP/ipa-files.txt"
           grep -Fxq "Payload/AltStore.app/AltStore" "$RUNNER_TEMP/ipa-files.txt"
           shasum -a 256 dist/*.ipa | tee dist/SHA256SUMS.txt
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: AltStore-2.3.5-Hotspot-V4
+          name: AltStore-2.3.5-Hotspot-V5
           path: dist/
           if-no-files-found: error
       - name: Upload build log
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Hotspot-V4-build-log
-          path: ${{ runner.temp }}/xcodebuild.log
+          name: Hotspot-V5-build-log
+          path: |
+            ${{ runner.temp }}/xcodebuild.log
+            ${{ runner.temp }}/idevice-build.log
           if-no-files-found: ignore
