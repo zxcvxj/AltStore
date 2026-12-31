@@ -21,6 +21,14 @@ public struct ShortcutsProvider: AppShortcutsProvider
                     ],
                     shortTitle: "Refresh All Apps",
                     systemImageName: "arrow.triangle.2.circlepath")
+        AppShortcut(intent: HotspotAutoRefreshIntent(),
+                    phrases: ["Automatically refresh \(.applicationName) apps over hotspot"],
+                    shortTitle: "Auto Refresh (Hotspot)",
+                    systemImageName: "personalhotspot")
+        AppShortcut(intent: HotspotForegroundRefreshIntent(),
+                    phrases: ["Open \(.applicationName) and refresh over hotspot"],
+                    shortTitle: "Refresh in AltStore",
+                    systemImageName: "arrow.clockwise")
     }
     
     public static var shortcutTileColor: ShortcutTileColor {
