@@ -29,11 +29,14 @@ final class OnDeviceClient: Sendable
     
     static let hotspotPreferenceKey = "AltStoreExperimentalHotspot"
     static let hotspotStatusKey = "AltStoreExperimentalHotspotLastStage"
+    static let classicProfilePreferenceKey = "AltStoreExperimentalClassicProfiles"
     static var usesHotspot: Bool { UserDefaults.standard.bool(forKey: hotspotPreferenceKey) }
+    static var usesClassicProfileService: Bool { UserDefaults.standard.object(forKey: classicProfilePreferenceKey) as? Bool ?? true }
     static var hasLocalInterface: Bool { HotspotTransport.localAddress() != nil }
 
     private let pairingFileData: Data
     private let hotspot: Bool
+    private let classicProfiles: Bool
     
     // idevice calls block their thread, so they all run on this shared background queue one at a time.
     private static let queue = DispatchQueue(label: "io.altstore.on-device-client", qos: .userInitiated)
@@ -69,6 +72,7 @@ final class OnDeviceClient: Sendable
             guard record["private_key"] != nil else { throw OnDeviceError.invalidPairingFile() }
         }
         self.hotspot = hotspot
+        self.classicProfiles = hotspot && Self.usesClassicProfileService
         self.pairingFileData = pairingFile
     }
     
@@ -80,33 +84,14 @@ final class OnDeviceClient: Sendable
             guard await Self.isVPNReachable() else { throw OperationError.vpnNotConnected() }
             return
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            Self.queue.async {
-                let result = Result {
-                    try HotspotWatchdog.run { watchdog in
-                        let lease = try HotspotTransport.open(pairingData: self.pairingFileData, watchdog: watchdog)
-                        defer { withExtendedLifetime(lease) { } }
-                        watchdog.begin("Connect provisioning service")
-                        var service: OpaquePointer?
-                        try HotspotTransport.check(misagent_connect_rsd(lease.adapter, lease.handshake, &service), stage: "Provisioning service")
-                        guard let service else { throw OperationError.unknown() }
-                        defer { misagent_client_free(service) }
-                        if verifyProfiles
-                        {
-                            // A successful connect is not proof the service responds to requests.
-                            // The explicit settings test performs one read-only round trip.
-                            watchdog.begin("Read installed provisioning profiles", seconds: 35)
-                            var profiles: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
-                            var lengths: UnsafeMutablePointer<Int>?
-                            var count = 0
-                            try HotspotTransport.check(misagent_copy_all(service, &profiles, &lengths, &count), stage: "Read installed provisioning profiles")
-                            misagent_free_profiles(profiles, lengths, count)
-                        }
-                        watchdog.begin("Close provisioning service and tunnel")
-                    }
-                }
-                continuation.resume(with: result)
-            }
+        if verifyProfiles
+        {
+            // Exercise the exact same profile transport as a refresh, read-only.
+            _ = try await installedProvisioningProfiles()
+        }
+        else
+        {
+            try await self.perform(withService: .misagent, operation: "Verify provisioning service") { _ in () }
         }
     }
 
@@ -182,14 +167,37 @@ final class OnDeviceClient: Sendable
     
     func installProvisioningProfile(_ profile: ALTProvisioningProfile) async throws
     {
-        try await self.perform(withService: .misagent, operation: "Install provisioning profile") { misagent in
-            try profile.data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-                let bytes = buffer.bindMemory(to: UInt8.self)
-                if let installError = misagent_install(misagent, bytes.baseAddress, bytes.count)
-                {
-                    throw OnDeviceError.serviceFailed(ffiError: installError)
+        do
+        {
+            try await self.perform(withService: .misagent, operation: "Install provisioning profile") { misagent in
+                try profile.data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                    let bytes = buffer.bindMemory(to: UInt8.self)
+                    if let installError = misagent_install(misagent, bytes.baseAddress, bytes.count)
+                    {
+                        throw OnDeviceError.serviceFailed(ffiError: installError)
+                    }
                 }
             }
+        }
+        catch
+        {
+            let original = error as NSError
+            // A missing response is not proof installation failed. Reconnect to
+            // the same authenticated transport and verify the exact signed bytes.
+            // Do not resend the mutation, delete an old profile, or assume success.
+            if hotspot, original.domain == "AltStore.Hotspot.Timeout",
+               original.userInfo["HotspotStage"] as? String == "Install provisioning profile"
+            {
+                if let installed = try? await installedProvisioningProfiles(),
+                   installed.contains(where: { $0.data == profile.data })
+                {
+                    UserDefaults.standard.set("Confirmed installed by read-back after timeout", forKey: Self.hotspotStatusKey)
+                    Logger.sideload.notice("Hotspot profile installation confirmed by exact read-back.")
+                    return
+                }
+                UserDefaults.standard.set("Install timed out; exact profile not confirmed by read-back", forKey: Self.hotspotStatusKey)
+            }
+            throw error
         }
     }
     
@@ -313,7 +321,10 @@ private extension OnDeviceClient
                 let result = Result {
                     if self.hotspot {
                         return try HotspotWatchdog.run { watchdog in
-                            try self._perform(withService: service, operation: operation, watchdog: watchdog, body)
+                            if case .misagent = service, self.classicProfiles {
+                                return try HotspotTransport.withClassicMisagent(pairingData: self.pairingFileData, watchdog: watchdog, operation: operation, body)
+                            }
+                            return try self._perform(withService: service, operation: operation, watchdog: watchdog, body)
                         }
                     }
                     return try self._perform(withService: service, operation: operation, watchdog: nil, body)
@@ -669,6 +680,74 @@ private enum HotspotTransport
         }
     }
 
+    static func withClassicMisagent<T>(pairingData: Data, watchdog: HotspotWatchdog, operation: String,
+                                       _ body: (OpaquePointer) throws -> T) throws -> T
+    {
+        watchdog.begin("Find local hotspot interface")
+        guard let address = localAddress() else {
+            throw NSError(domain: "AltStore.Hotspot", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "No hotspot or Wi-Fi interface. Turn on Personal Hotspot and Allow Others to Join."
+            ])
+        }
+        watchdog.begin("Read Classic pairing record")
+        var record: OpaquePointer?
+        try pairingData.withUnsafeBytes { bytes in
+            try check(idevice_pairing_file_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), &record), stage: "Read Classic pairing record")
+        }
+        let pairing = try required(record, stage: "Classic pairing record")
+        defer { idevice_pairing_file_free(pairing) }
+
+        watchdog.begin("Connect Lockdown")
+        let lockdownFD = try openLocal(address: address, port: 62078)
+        defer { Darwin.close(lockdownFD) }
+        let monitor = try watchdog.track(lockdownFD)
+        defer { watchdog.release(monitor) }
+        let socket = try wrap(lockdownFD)
+        var lockdownHandle: OpaquePointer?
+        // These constructors consume their non-null input handle, including on failure.
+        try check(lockdownd_new(socket, &lockdownHandle), stage: "Lockdown setup")
+        let lockdown = try required(lockdownHandle, stage: "Lockdown setup")
+        defer { lockdownd_client_free(lockdown) }
+        watchdog.begin("Verify Classic pairing trust")
+        try check(lockdownd_start_session(lockdown, pairing), stage: "Verify Classic trust")
+
+        let (heartbeatSocket, heartbeatFD) = try service("com.apple.mobile.heartbeat", lockdown: lockdown, pairing: pairing, address: address, watchdog: watchdog, name: "heartbeat")
+        var heartbeatHandle: OpaquePointer?
+        do
+        {
+            watchdog.begin("Initialize heartbeat")
+            try check(heartbeat_new(heartbeatSocket, &heartbeatHandle), stage: "Heartbeat setup")
+        }
+        catch
+        {
+            Darwin.close(heartbeatFD)
+            throw error
+        }
+        guard let heartbeatHandle else {
+            Darwin.close(heartbeatFD)
+            throw failure("Heartbeat setup", code: EIO)
+        }
+        let heartbeat = LocalHeartbeat(handle: heartbeatHandle, fd: heartbeatFD)
+        defer { heartbeat.stop() }
+
+        // Start the original Lockdown service, not the RSD shim.  The service()
+        // helper honors any TLS requirement returned by the trusted Lockdown session.
+        let (device, serviceFD) = try service("com.apple.misagent", lockdown: lockdown,
+                                              pairing: pairing, address: address,
+                                              watchdog: watchdog, name: "Classic provisioning service")
+        defer { Darwin.close(serviceFD) }
+        watchdog.begin("Initialize Classic provisioning service")
+        var handle: OpaquePointer?
+        // This small source-built idevice FFI constructor consumes the existing Idevice handle.
+        try check(altstore_misagent_from_device(device, &handle), stage: "Classic provisioning service")
+        let client = try required(handle, stage: "Classic provisioning service")
+        defer { misagent_client_free(client) }
+        watchdog.begin(operation, seconds: 35)
+        let result = try body(client)
+        watchdog.begin("Close Classic provisioning service")
+        return result
+    }
+
     static func open(pairingData: Data, watchdog: HotspotWatchdog) throws -> DeviceTunnelLease
     {
         watchdog.begin("Find local hotspot interface")
@@ -827,7 +906,7 @@ private final class HotspotWatchdog: @unchecked Sendable
         guard !finished, generation == token, timedOut == nil else { return }
         let message = "Timed out at \(stage) after \(Int(seconds))s. If the operation does not stop, close and reopen AltStore before retrying."
         timedOut = NSError(domain: "AltStore.Hotspot.Timeout", code: Int(ETIMEDOUT),
-                           userInfo: [NSLocalizedDescriptionKey: message])
+                           userInfo: [NSLocalizedDescriptionKey: message, "HotspotStage": stage])
         UserDefaults.standard.set(message, forKey: OnDeviceClient.hotspotStatusKey)
         Logger.sideload.error("Hotspot stage timed out: \(stage, privacy: .public)")
         for fd in sockets { _ = Darwin.shutdown(fd, SHUT_RDWR) }
