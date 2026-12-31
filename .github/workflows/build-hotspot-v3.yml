@@ -1,4 +1,4 @@
-name: AltStore Classic Hotspot V3
+name: AltStore Classic Hotspot V4
 on:
   workflow_dispatch:
   push:
@@ -72,7 +72,7 @@ jobs:
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/AltStoreDerived" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION=81 ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CURRENT_PROJECT_VERSION=82 ENABLE_USER_SCRIPT_SANDBOXING=NO \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
       - name: Package re-signable IPA
         shell: bash
@@ -98,21 +98,21 @@ jobs:
             codesign --force --sign - --entitlements AltWidget/AltWidgetExtension.entitlements "$extension"
           done < <(find "$app" -name '*.appex' -print0)
           codesign --force --sign - --entitlements AltStore/AltStore.entitlements "$app"
-          (cd "$RUNNER_TEMP/package" && zip -qry "$GITHUB_WORKSPACE/dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa" Payload)
-          unzip -tq dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa
-          unzip -Z1 dist/AltStore-2.3.5-Hotspot-V3-unsigned.ipa > "$RUNNER_TEMP/ipa-files.txt"
+          (cd "$RUNNER_TEMP/package" && zip -qry "$GITHUB_WORKSPACE/dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa" Payload)
+          unzip -tq dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa
+          unzip -Z1 dist/AltStore-2.3.5-Hotspot-V4-unsigned.ipa > "$RUNNER_TEMP/ipa-files.txt"
           grep -Fxq "Payload/AltStore.app/AltStore" "$RUNNER_TEMP/ipa-files.txt"
           shasum -a 256 dist/*.ipa | tee dist/SHA256SUMS.txt
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: AltStore-2.3.5-Hotspot-V3
+          name: AltStore-2.3.5-Hotspot-V4
           path: dist/
           if-no-files-found: error
       - name: Upload build log
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Hotspot-V3-build-log
+          name: Hotspot-V4-build-log
           path: ${{ runner.temp }}/xcodebuild.log
           if-no-files-found: ignore
