@@ -893,12 +893,12 @@ extension AppManager
     }
     
     @discardableResult
-    func refresh(_ installedApps: [InstalledApp], presentingViewController: UIViewController?, group: RefreshGroup? = nil) -> RefreshGroup
+    func refresh(_ installedApps: [InstalledApp], presentingViewController: UIViewController?, group: RefreshGroup? = nil, completesEmptyGroup: Bool = false) -> RefreshGroup
     {
         let group = group ?? RefreshGroup()
         
         let operations = installedApps.map { AppOperation.refresh($0) }
-        return self.perform(operations, presentingViewController: presentingViewController, group: group)
+        return self.perform(operations, presentingViewController: presentingViewController, group: group, completesEmptyGroup: completesEmptyGroup)
     }
     
     func activate(_ installedApp: InstalledApp, presentingViewController: UIViewController?, completionHandler: @escaping (Result<InstalledApp, Error>) -> Void)
@@ -1271,9 +1271,18 @@ private extension AppManager
     }
     
     @discardableResult
-    private func perform(_ operations: [AppOperation], presentingViewController: UIViewController?, group: RefreshGroup) -> RefreshGroup
+    private func perform(_ operations: [AppOperation], presentingViewController: UIViewController?, group: RefreshGroup, completesEmptyGroup: Bool = false) -> RefreshGroup
     {
         let operations = operations.filter { self.progress(for: $0) == nil || self.progress(for: $0)?.isCancelled == true }
+
+        // A background caller supplies an empty group with its completion
+        // handler already installed. If nothing can run, complete it instead
+        // of leaving the caller waiting for nonexistent operations.
+        if completesEmptyGroup && operations.isEmpty
+        {
+            group.completionHandler?([:])
+            return group
+        }
         
         for operation in operations
         {
