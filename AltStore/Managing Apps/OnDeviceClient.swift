@@ -28,6 +28,7 @@ final class OnDeviceClient: Sendable
     }()
     
     static let hotspotPreferenceKey = "AltStoreExperimentalHotspot"
+    static let hotspotStatusKey = "AltStoreExperimentalHotspotLastStage"
     static var usesHotspot: Bool { UserDefaults.standard.bool(forKey: hotspotPreferenceKey) }
     static var hasLocalInterface: Bool { HotspotTransport.localAddress() != nil }
 
@@ -72,7 +73,7 @@ final class OnDeviceClient: Sendable
     }
     
     // Run an authenticated, read-only tunnel test before requesting Apple sign-in.
-    func validateConnection() async throws
+    func validateConnection(verifyProfiles: Bool = false) async throws
     {
         if !hotspot
         {
@@ -81,17 +82,30 @@ final class OnDeviceClient: Sendable
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             Self.queue.async {
-                do
-                {
-                    let lease = try HotspotTransport.open(pairingData: self.pairingFileData)
-                    defer { withExtendedLifetime(lease) { } }
-                    var service: OpaquePointer?
-                    try HotspotTransport.check(misagent_connect_rsd(lease.adapter, lease.handshake, &service), stage: "Provisioning service")
-                    guard let service else { throw OperationError.unknown() }
-                    misagent_client_free(service)
-                    continuation.resume(returning: ())
+                let result = Result {
+                    try HotspotWatchdog.run { watchdog in
+                        let lease = try HotspotTransport.open(pairingData: self.pairingFileData, watchdog: watchdog)
+                        defer { withExtendedLifetime(lease) { } }
+                        watchdog.begin("Connect provisioning service")
+                        var service: OpaquePointer?
+                        try HotspotTransport.check(misagent_connect_rsd(lease.adapter, lease.handshake, &service), stage: "Provisioning service")
+                        guard let service else { throw OperationError.unknown() }
+                        defer { misagent_client_free(service) }
+                        if verifyProfiles
+                        {
+                            // A successful connect is not proof the service responds to requests.
+                            // The explicit settings test performs one read-only round trip.
+                            watchdog.begin("Read installed provisioning profiles", seconds: 35)
+                            var profiles: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
+                            var lengths: UnsafeMutablePointer<Int>?
+                            var count = 0
+                            try HotspotTransport.check(misagent_copy_all(service, &profiles, &lengths, &count), stage: "Read installed provisioning profiles")
+                            misagent_free_profiles(profiles, lengths, count)
+                        }
+                        watchdog.begin("Close provisioning service and tunnel")
+                    }
                 }
-                catch { continuation.resume(throwing: error) }
+                continuation.resume(with: result)
             }
         }
     }
@@ -106,7 +120,7 @@ final class OnDeviceClient: Sendable
         Logger.sideload.notice("Transferring \(bundleIdentifier, privacy: .public) to device...")
         
         // First, copy the .ipa into the device's staging folder.
-        try await self.perform(withService: .afc) { afc in
+        try await self.perform(withService: .afc, operation: "Transfer app to device") { afc in
             let ipaData = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
             
             // Create the staging folder in case AltStore wasn't installed with AltServer (which usually creates it).
@@ -146,7 +160,7 @@ final class OnDeviceClient: Sendable
         Logger.sideload.notice("Installing \(bundleIdentifier, privacy: .public)...")
         
         // Then, ask the device to install the app from that staged file.
-        try await self.perform(withService: .installationProxy) { proxy in
+        try await self.perform(withService: .installationProxy, operation: "Install app") { proxy in
             if let installError = installation_proxy_install(proxy, stagingPath, nil)
             {
                 throw OnDeviceError.serviceFailed(ffiError: installError)
@@ -158,7 +172,7 @@ final class OnDeviceClient: Sendable
     
     func removeApp(bundleIdentifier: String) async throws
     {
-        try await self.perform(withService: .installationProxy) { proxy in
+        try await self.perform(withService: .installationProxy, operation: "Remove app") { proxy in
             if let uninstallError = installation_proxy_uninstall(proxy, bundleIdentifier, nil)
             {
                 throw OnDeviceError.serviceFailed(ffiError: uninstallError)
@@ -168,7 +182,7 @@ final class OnDeviceClient: Sendable
     
     func installProvisioningProfile(_ profile: ALTProvisioningProfile) async throws
     {
-        try await self.perform(withService: .misagent) { misagent in
+        try await self.perform(withService: .misagent, operation: "Install provisioning profile") { misagent in
             try profile.data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
                 let bytes = buffer.bindMemory(to: UInt8.self)
                 if let installError = misagent_install(misagent, bytes.baseAddress, bytes.count)
@@ -181,7 +195,7 @@ final class OnDeviceClient: Sendable
     
     func installedProvisioningProfiles() async throws -> [ALTProvisioningProfile]
     {
-        try await self.perform(withService: .misagent) { misagent in
+        try await self.perform(withService: .misagent, operation: "Read installed provisioning profiles") { misagent in
             // misagent hands back two arrays: the raw bytes of each installed profile, and the length of each one.
             var rawProfiles: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
             var lengths: UnsafeMutablePointer<Int>?
@@ -213,7 +227,7 @@ final class OnDeviceClient: Sendable
     
     func removeProvisioningProfile(_ profile: ALTProvisioningProfile) async throws
     {
-        try await self.perform(withService: .misagent) { misagent in
+        try await self.perform(withService: .misagent, operation: "Remove provisioning profile") { misagent in
             if let removeError = misagent_remove(misagent, profile.uuid.uuidString.lowercased()) // Lowercase required, confirmed on device.
             {
                 throw OnDeviceError.serviceFailed(ffiError: removeError)
@@ -289,24 +303,31 @@ private extension OnDeviceClient
     }
     
     // Runs a device session on the shared background queue, suspending until it finishes. Sessions always run to completion.
-    func perform<T>(withService service: Service, _ body: @escaping (OpaquePointer) throws -> T) async throws -> T
+    func perform<T>(withService service: Service, operation: String, _ body: @escaping (OpaquePointer) throws -> T) async throws -> T
     {
         // Make sure the device is reachable (Wi-Fi + VPN on) before we touch the tunnel. (This also means a socket error later can't be blamed on the VPN.)
         if !hotspot { guard await Self.isVPNReachable() else { throw OperationError.vpnNotConnected() } }
 
         return try await withCheckedThrowingContinuation { continuation in
             Self.queue.async {
-                let result = Result { try self._perform(withService: service, body) }
+                let result = Result {
+                    if self.hotspot {
+                        return try HotspotWatchdog.run { watchdog in
+                            try self._perform(withService: service, operation: operation, watchdog: watchdog, body)
+                        }
+                    }
+                    return try self._perform(withService: service, operation: operation, watchdog: nil, body)
+                }
                 continuation.resume(with: result)
             }
         }
     }
     
     // One complete conversation with the device: opens a new tunnel, connects the requested service, runs the work, and closes everything before returning.
-    func _perform<T>(withService service: Service, _ body: (OpaquePointer) throws -> T) throws -> T
+    func _perform<T>(withService service: Service, operation: String, watchdog: HotspotWatchdog?, _ body: (OpaquePointer) throws -> T) throws -> T
     {
         let lease: DeviceTunnelLease
-        if hotspot { lease = try HotspotTransport.open(pairingData: pairingFileData) }
+        if let watchdog { lease = try HotspotTransport.open(pairingData: pairingFileData, watchdog: watchdog) }
         else { lease = try openVPNTunnel() }
         let adapter = lease.adapter
         let handshake = lease.handshake
@@ -315,6 +336,7 @@ private extension OnDeviceClient
         // 3. Connect the requested service, run the work, then free everything.
         var client: OpaquePointer?
         
+        watchdog?.begin("Connect device service")
         let serviceError: UnsafeMutablePointer<IdeviceFfiError>?
         switch service
         {
@@ -339,7 +361,17 @@ private extension OnDeviceClient
             }
         }
         
-        return try body(client)
+        let timeout: Double
+        switch service
+        {
+        case .misagent: timeout = 35
+        case .afc: timeout = 180
+        case .installationProxy: timeout = 300
+        }
+        watchdog?.begin(operation, seconds: timeout)
+        let result = try body(client)
+        watchdog?.begin("Close device service and tunnel")
+        return result
     }
     private func openVPNTunnel() throws -> DeviceTunnelLease
     {
@@ -603,19 +635,23 @@ private enum HotspotTransport
     }
 
     static func service(_ identifier: String, lockdown: OpaquePointer, pairing: OpaquePointer,
-                        address: String) throws -> (OpaquePointer, Int32)
+                        address: String, watchdog: HotspotWatchdog, name: String) throws -> (OpaquePointer, Int32)
     {
+        watchdog.begin("Start " + name)
         var port: UInt16 = 0
         var needsTLS = false
         try check(lockdownd_start_service(lockdown, identifier, &port, &needsTLS), stage: "Start service")
+        watchdog.begin("Connect " + name)
         let fd = try openLocal(address: address, port: port)
         do
         {
+            _ = try watchdog.track(fd)
             let device = try wrap(fd)
             do
             {
                 if needsTLS
                 {
+                    watchdog.begin("TLS for " + name)
                     try check(idevice_start_session(device, pairing, false), stage: "Service TLS")
                 }
                 return (device, fd)
@@ -633,13 +669,15 @@ private enum HotspotTransport
         }
     }
 
-    static func open(pairingData: Data) throws -> DeviceTunnelLease
+    static func open(pairingData: Data, watchdog: HotspotWatchdog) throws -> DeviceTunnelLease
     {
+        watchdog.begin("Find local hotspot interface")
         guard let address = localAddress() else {
             throw NSError(domain: "AltStore.Hotspot", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "No hotspot or Wi-Fi interface. Turn on Personal Hotspot and Allow Others to Join."
             ])
         }
+        watchdog.begin("Read Classic pairing record")
         var record: OpaquePointer?
         try pairingData.withUnsafeBytes { bytes in
             try check(idevice_pairing_file_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), &record), stage: "Read Classic pairing record")
@@ -647,20 +685,25 @@ private enum HotspotTransport
         let pairing = try required(record, stage: "Classic pairing record")
         defer { idevice_pairing_file_free(pairing) }
 
+        watchdog.begin("Connect Lockdown")
         let lockdownFD = try openLocal(address: address, port: 62078)
         defer { Darwin.close(lockdownFD) }
+        let monitor = try watchdog.track(lockdownFD)
+        defer { watchdog.release(monitor) }
         let socket = try wrap(lockdownFD)
         var lockdownHandle: OpaquePointer?
         // These constructors consume their non-null input handle, including on failure.
         try check(lockdownd_new(socket, &lockdownHandle), stage: "Lockdown setup")
         let lockdown = try required(lockdownHandle, stage: "Lockdown setup")
         defer { lockdownd_client_free(lockdown) }
+        watchdog.begin("Verify Classic pairing trust")
         try check(lockdownd_start_session(lockdown, pairing), stage: "Verify Classic trust")
 
-        let (heartbeatSocket, heartbeatFD) = try service("com.apple.mobile.heartbeat", lockdown: lockdown, pairing: pairing, address: address)
+        let (heartbeatSocket, heartbeatFD) = try service("com.apple.mobile.heartbeat", lockdown: lockdown, pairing: pairing, address: address, watchdog: watchdog, name: "heartbeat")
         var heartbeatHandle: OpaquePointer?
         do
         {
+            watchdog.begin("Initialize heartbeat")
             try check(heartbeat_new(heartbeatSocket, &heartbeatHandle), stage: "Heartbeat setup")
         }
         catch
@@ -676,14 +719,16 @@ private enum HotspotTransport
         var transferredHeartbeat = false
         defer { if !transferredHeartbeat { heartbeat.stop() } }
 
-        let (proxySocket, proxyFD) = try service("com.apple.internal.devicecompute.CoreDeviceProxy", lockdown: lockdown, pairing: pairing, address: address)
+        let (proxySocket, proxyFD) = try service("com.apple.internal.devicecompute.CoreDeviceProxy", lockdown: lockdown, pairing: pairing, address: address, watchdog: watchdog, name: "CoreDeviceProxy")
         defer { Darwin.close(proxyFD) }
+        watchdog.begin("Initialize CoreDeviceProxy")
         var proxyHandle: OpaquePointer?
         try check(core_device_proxy_new(proxySocket, &proxyHandle), stage: "CoreDeviceProxy")
         let proxy = try required(proxyHandle, stage: "CoreDeviceProxy")
         var rsdPort: UInt16 = 0
         do
         {
+            watchdog.begin("Read RSD port")
             try check(core_device_proxy_get_server_rsd_port(proxy, &rsdPort), stage: "RSD port")
         }
         catch
@@ -692,21 +737,121 @@ private enum HotspotTransport
             throw error
         }
         var adapterHandle: OpaquePointer?
+        watchdog.begin("Create CoreDevice tunnel")
         try check(core_device_proxy_create_tcp_adapter(proxy, &adapterHandle), stage: "CoreDevice tunnel")
         let adapter = try required(adapterHandle, stage: "CoreDevice tunnel")
         var transferredAdapter = false
         defer { if !transferredAdapter { adapter_free(adapter) } }
 
+        watchdog.begin("Connect RSD socket")
         var streamHandle: OpaquePointer?
         try check(adapter_connect(adapter, rsdPort, &streamHandle), stage: "RSD socket")
         let stream = try required(streamHandle, stage: "RSD socket")
+        watchdog.begin("RSD handshake")
         var handshakeHandle: OpaquePointer?
         try check(rsd_handshake_new(stream, &handshakeHandle), stage: "RSD handshake")
         let handshake = try required(handshakeHandle, stage: "RSD handshake")
         transferredAdapter = true
         transferredHeartbeat = true
         Logger.sideload.notice("Experimental hotspot RSD tunnel established.")
+        watchdog.begin("Release Lockdown session")
         return DeviceTunnelLease(adapter: adapter, handshake: handshake, heartbeat: heartbeat)
+    }
+}
+
+// Only monitors the experimental hotspot transport. A timer can interrupt socket I/O
+// by shutting down our own duplicate descriptors; it never frees a live C/Rust handle.
+// Each completed stage invalidates the previous timer. If a foreign runtime does not
+// unwind on socket shutdown, the last stage remains visible even after relaunch.
+private final class HotspotWatchdog: @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var sockets = Set<Int32>()
+    private var stage = "Start hotspot operation"
+    private var timedOut: NSError?
+    private var finished = false
+
+    static func run<T>(_ body: (HotspotWatchdog) throws -> T) throws -> T
+    {
+        let watchdog = HotspotWatchdog()
+        let result = Result { try body(watchdog) }
+        return try watchdog.complete(result)
+    }
+
+    func begin(_ name: String, seconds: Double = 20)
+    {
+        lock.lock()
+        if timedOut != nil || finished
+        {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let token = generation
+        stage = name
+        UserDefaults.standard.set("Running: " + name, forKey: OnDeviceClient.hotspotStatusKey)
+        lock.unlock()
+        Logger.sideload.notice("Hotspot stage: \(name, privacy: .public)")
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) { [weak self] in
+            self?.expire(token, stage: name, seconds: seconds)
+        }
+    }
+
+    func track(_ fd: Int32) throws -> Int32
+    {
+        let monitor = Darwin.dup(fd)
+        guard monitor >= 0 else { throw HotspotTransport.failure("Monitor socket", code: errno) }
+        lock.lock()
+        defer { lock.unlock() }
+        if let timedOut
+        {
+            Darwin.close(monitor)
+            throw timedOut
+        }
+        sockets.insert(monitor)
+        return monitor
+    }
+
+    func release(_ monitor: Int32)
+    {
+        lock.lock()
+        defer { lock.unlock() }
+        if sockets.remove(monitor) != nil { Darwin.close(monitor) }
+    }
+
+    private func expire(_ token: UInt64, stage: String, seconds: Double)
+    {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished, generation == token, timedOut == nil else { return }
+        let message = "Timed out at \(stage) after \(Int(seconds))s. If the operation does not stop, close and reopen AltStore before retrying."
+        timedOut = NSError(domain: "AltStore.Hotspot.Timeout", code: Int(ETIMEDOUT),
+                           userInfo: [NSLocalizedDescriptionKey: message])
+        UserDefaults.standard.set(message, forKey: OnDeviceClient.hotspotStatusKey)
+        Logger.sideload.error("Hotspot stage timed out: \(stage, privacy: .public)")
+        for fd in sockets { _ = Darwin.shutdown(fd, SHUT_RDWR) }
+    }
+
+    private func complete<T>(_ result: Result<T, Error>) throws -> T
+    {
+        lock.lock()
+        finished = true
+        generation &+= 1
+        for fd in sockets { Darwin.close(fd) }
+        sockets.removeAll()
+        let timeout = timedOut
+        if timeout == nil
+        {
+            switch result
+            {
+            case .success: UserDefaults.standard.set("Completed", forKey: OnDeviceClient.hotspotStatusKey)
+            case .failure: UserDefaults.standard.set("Failed at: " + stage, forKey: OnDeviceClient.hotspotStatusKey)
+            }
+        }
+        lock.unlock()
+        if let timeout { throw timeout }
+        return try result.get()
     }
 }
 
