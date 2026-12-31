@@ -94,6 +94,10 @@ public class Keychain
     @KeychainItem(key: "devicePairingFile", synchronizable: false)
     public var devicePairingFile: Data?
 
+    // Separate local-only record: switching transports must not replace the existing RP pairing.
+    @KeychainItem(key: "hotspotPairingFile", synchronizable: false)
+    public var hotspotPairingFile: Data?
+
     private init()
     {
     }
