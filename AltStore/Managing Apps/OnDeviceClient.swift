@@ -30,13 +30,16 @@ final class OnDeviceClient: Sendable
     static let hotspotPreferenceKey = "AltStoreExperimentalHotspot"
     static let hotspotStatusKey = "AltStoreExperimentalHotspotLastStage"
     static let classicProfilePreferenceKey = "AltStoreExperimentalClassicProfiles"
+    static let classicAppPreferenceKey = "AltStoreExperimentalClassicApps"
     static var usesHotspot: Bool { UserDefaults.standard.bool(forKey: hotspotPreferenceKey) }
     static var usesClassicProfileService: Bool { UserDefaults.standard.object(forKey: classicProfilePreferenceKey) as? Bool ?? true }
+    static var usesClassicAppServices: Bool { UserDefaults.standard.object(forKey: classicAppPreferenceKey) as? Bool ?? true }
     static var hasLocalInterface: Bool { HotspotTransport.localAddress() != nil }
 
     private let pairingFileData: Data
     private let hotspot: Bool
     private let classicProfiles: Bool
+    private let classicApps: Bool
     
     // idevice calls block their thread, so they all run on this shared background queue one at a time.
     private static let queue = DispatchQueue(label: "io.altstore.on-device-client", qos: .userInitiated)
@@ -73,6 +76,7 @@ final class OnDeviceClient: Sendable
         }
         self.hotspot = hotspot
         self.classicProfiles = hotspot && Self.usesClassicProfileService
+        self.classicApps = hotspot && Self.usesClassicAppServices
         self.pairingFileData = pairingFile
     }
     
@@ -95,6 +99,20 @@ final class OnDeviceClient: Sendable
         }
     }
 
+    // Read-only test for the app-management path; it never installs or removes an app.
+    func validateAppServices() async throws
+    {
+        try await self.perform(withService: .afc, operation: "Read AFC device information") { afc in
+            var info = AfcDeviceInfo()
+            if let error = afc_get_device_info(afc, &info)
+            {
+                throw OnDeviceError.serviceFailed(ffiError: error)
+            }
+            afc_device_info_free(&info)
+        }
+        try await self.perform(withService: .installationProxy, operation: "Verify installation proxy") { _ in () }
+    }
+
     func installApp(ipaURL: URL, bundleIdentifier: String, progress: Progress) async throws
     {
         progress.totalUnitCount = 100
@@ -105,10 +123,11 @@ final class OnDeviceClient: Sendable
         Logger.sideload.notice("Transferring \(bundleIdentifier, privacy: .public) to device...")
         
         // First, copy the .ipa into the device's staging folder.
-        try await self.perform(withService: .afc, operation: "Transfer app to device") { afc in
+        try await self.performMonitored(withService: .afc, operation: "Transfer app to device") { afc, watchdog in
             let ipaData = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
             
             // Create the staging folder in case AltStore wasn't installed with AltServer (which usually creates it).
+            if self.classicApps { watchdog?.begin("Prepare PublicStaging directory", seconds: 35) }
             if let makeDirectoryError = afc_make_directory(afc, stagingDirectory)
             {
                 // Directory likely already exists, so log error instead of throwing.
@@ -116,31 +135,80 @@ final class OnDeviceClient: Sendable
                 Logger.sideload.info("Failed to create PublicStaging directory: \(error.ffiUnderlyingError?.localizedDescription ?? "unknown error", privacy: .public)")
             }
             
+            if self.classicApps { watchdog?.begin("Open staged app file", seconds: 35) }
             var file: OpaquePointer?
             if let openError = afc_file_open(afc, stagingPath, AfcWrOnly, &file)
             {
                 throw OnDeviceError.serviceFailed(ffiError: openError)
             }
+            guard let openedFile = file else { throw OperationError.unknown() }
             defer
             {
-                // Close the file, and since we can't throw, just log any error and free it.
-                if let closeError = afc_file_close(file)
+                // On the original transport, retain the existing cleanup semantics.
+                if let file, let closeError = afc_file_close(file)
                 {
                     let error = OnDeviceError.serviceFailed(ffiError: closeError)
                     Logger.sideload.error("Failed to close staged .ipa on device: \(error.ffiUnderlyingError?.localizedDescription ?? "unknown error", privacy: .public)")
                 }
             }
             
-            try ipaData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
-                let bytes = buffer.bindMemory(to: UInt8.self)
-                if let writeError = afc_file_write(file, bytes.baseAddress, bytes.count)
+            if self.classicApps
+            {
+                // Send bounded chunks and renew the inactivity deadline only when
+                // the device acknowledges data. Never install a partial file.
+                try ipaData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                    let bytes = buffer.bindMemory(to: UInt8.self)
+                    guard let base = bytes.baseAddress, !bytes.isEmpty else { throw OperationError.invalidParameters() }
+                    let chunkSize = 1024 * 1024
+                    var offset = 0
+                    while offset < bytes.count
+                    {
+                        let percent = Int(Double(offset) * 100 / Double(bytes.count))
+                        watchdog?.begin("Transfer app to device (\(percent)%)", seconds: 45)
+                        let count = min(chunkSize, bytes.count - offset)
+                        if let error = afc_file_write(openedFile, base.advanced(by: offset), count)
+                        {
+                            throw OnDeviceError.serviceFailed(ffiError: error)
+                        }
+                        offset += count
+                        progress.completedUnitCount = Int64(Double(offset) * 50 / Double(bytes.count))
+                    }
+                }
+                watchdog?.begin("Close staged app file", seconds: 35)
+                // The FFI close consumes the handle even on failure.
+                file = nil
+                if let closeError = afc_file_close(openedFile)
                 {
-                    throw OnDeviceError.serviceFailed(ffiError: writeError)
+                    throw OnDeviceError.serviceFailed(ffiError: closeError)
+                }
+                watchdog?.begin("Verify staged app file size", seconds: 35)
+                var info = AfcFileInfo()
+                if let error = afc_get_file_info(afc, stagingPath, &info)
+                {
+                    throw OnDeviceError.serviceFailed(ffiError: error)
+                }
+                defer { afc_file_info_free(&info) }
+                guard UInt64(info.size) == UInt64(ipaData.count) else
+                {
+                    throw NSError(domain: "AltStore.Hotspot.Transfer", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Staged app size does not match the source IPA. Installation was stopped."
+                    ])
+                }
+            }
+            else
+            {
+                // Preserve the original VPN and experimental RSD upload path.
+                try ipaData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+                    let bytes = buffer.bindMemory(to: UInt8.self)
+                    if let writeError = afc_file_write(openedFile, bytes.baseAddress, bytes.count)
+                    {
+                        throw OnDeviceError.serviceFailed(ffiError: writeError)
+                    }
                 }
             }
         }
         
-        progress.completedUnitCount += 50
+        progress.completedUnitCount = 50
         
         Logger.sideload.notice("Installing \(bundleIdentifier, privacy: .public)...")
         
@@ -313,7 +381,15 @@ private extension OnDeviceClient
     // Runs a device session on the shared background queue, suspending until it finishes. Sessions always run to completion.
     func perform<T>(withService service: Service, operation: String, _ body: @escaping (OpaquePointer) throws -> T) async throws -> T
     {
-        // Make sure the device is reachable (Wi-Fi + VPN on) before we touch the tunnel. (This also means a socket error later can't be blamed on the VPN.)
+        try await performMonitored(withService: service, operation: operation) { client, _ in
+            try body(client)
+        }
+    }
+
+    func performMonitored<T>(withService service: Service, operation: String,
+                             _ body: @escaping (OpaquePointer, HotspotWatchdog?) throws -> T) async throws -> T
+    {
+        // Make sure the device is reachable (Wi-Fi + VPN on) before we touch the tunnel.
         if !hotspot { guard await Self.isVPNReachable() else { throw OperationError.vpnNotConnected() } }
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -321,19 +397,26 @@ private extension OnDeviceClient
                 let result = Result {
                     if self.hotspot {
                         return try HotspotWatchdog.run { watchdog in
-                            if case .misagent = service, self.classicProfiles {
-                                return try HotspotTransport.withClassicMisagent(pairingData: self.pairingFileData, watchdog: watchdog, operation: operation, body)
+                            switch service
+                            {
+                            case .misagent where self.classicProfiles:
+                                return try HotspotTransport.withClassicMisagent(pairingData: self.pairingFileData, watchdog: watchdog, operation: operation) { try body($0, watchdog) }
+                            case .afc where self.classicApps:
+                                return try HotspotTransport.withClassicAppService(.afc, pairingData: self.pairingFileData, watchdog: watchdog, operation: operation) { try body($0, watchdog) }
+                            case .installationProxy where self.classicApps:
+                                return try HotspotTransport.withClassicAppService(.installationProxy, pairingData: self.pairingFileData, watchdog: watchdog, operation: operation) { try body($0, watchdog) }
+                            default:
+                                return try self._perform(withService: service, operation: operation, watchdog: watchdog) { try body($0, watchdog) }
                             }
-                            return try self._perform(withService: service, operation: operation, watchdog: watchdog, body)
                         }
                     }
-                    return try self._perform(withService: service, operation: operation, watchdog: nil, body)
+                    return try self._perform(withService: service, operation: operation, watchdog: nil) { try body($0, nil) }
                 }
                 continuation.resume(with: result)
             }
         }
     }
-    
+
     // One complete conversation with the device: opens a new tunnel, connects the requested service, runs the work, and closes everything before returning.
     func _perform<T>(withService service: Service, operation: String, watchdog: HotspotWatchdog?, _ body: (OpaquePointer) throws -> T) throws -> T
     {
@@ -678,6 +761,106 @@ private enum HotspotTransport
             Darwin.close(fd)
             throw error
         }
+    }
+
+    enum AppService
+    {
+        case afc
+        case installationProxy
+    }
+
+    static func withClassicAppService<T>(_ appService: AppService, pairingData: Data, watchdog: HotspotWatchdog, operation: String,
+                                       _ body: (OpaquePointer) throws -> T) throws -> T
+    {
+        watchdog.begin("Find local hotspot interface")
+        guard let address = localAddress() else {
+            throw NSError(domain: "AltStore.Hotspot", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "No hotspot or Wi-Fi interface. Turn on Personal Hotspot and Allow Others to Join."
+            ])
+        }
+        watchdog.begin("Read Classic pairing record")
+        var record: OpaquePointer?
+        try pairingData.withUnsafeBytes { bytes in
+            try check(idevice_pairing_file_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), &record), stage: "Read Classic pairing record")
+        }
+        let pairing = try required(record, stage: "Classic pairing record")
+        defer { idevice_pairing_file_free(pairing) }
+
+        watchdog.begin("Connect Lockdown")
+        let lockdownFD = try openLocal(address: address, port: 62078)
+        defer { Darwin.close(lockdownFD) }
+        let monitor = try watchdog.track(lockdownFD)
+        defer { watchdog.release(monitor) }
+        let socket = try wrap(lockdownFD)
+        var lockdownHandle: OpaquePointer?
+        // These constructors consume their non-null input handle, including on failure.
+        try check(lockdownd_new(socket, &lockdownHandle), stage: "Lockdown setup")
+        let lockdown = try required(lockdownHandle, stage: "Lockdown setup")
+        defer { lockdownd_client_free(lockdown) }
+        watchdog.begin("Verify Classic pairing trust")
+        try check(lockdownd_start_session(lockdown, pairing), stage: "Verify Classic trust")
+
+        let (heartbeatSocket, heartbeatFD) = try service("com.apple.mobile.heartbeat", lockdown: lockdown, pairing: pairing, address: address, watchdog: watchdog, name: "heartbeat")
+        var heartbeatHandle: OpaquePointer?
+        do
+        {
+            watchdog.begin("Initialize heartbeat")
+            try check(heartbeat_new(heartbeatSocket, &heartbeatHandle), stage: "Heartbeat setup")
+        }
+        catch
+        {
+            Darwin.close(heartbeatFD)
+            throw error
+        }
+        guard let heartbeatHandle else {
+            Darwin.close(heartbeatFD)
+            throw failure("Heartbeat setup", code: EIO)
+        }
+        let heartbeat = LocalHeartbeat(handle: heartbeatHandle, fd: heartbeatFD)
+        defer { heartbeat.stop() }
+
+        let identifier: String
+        let name: String
+        let timeout: Double
+        switch appService
+        {
+        case .afc:
+            identifier = "com.apple.afc"
+            name = "Classic AFC"
+            timeout = 180
+        case .installationProxy:
+            identifier = "com.apple.mobile.installation_proxy"
+            name = "Classic installation proxy"
+            timeout = 300
+        }
+
+        // Reuse the authenticated Classic session. Respect the service's TLS flag.
+        let (device, serviceFD) = try service(identifier, lockdown: lockdown, pairing: pairing,
+                                              address: address, watchdog: watchdog, name: name)
+        defer { Darwin.close(serviceFD) }
+        watchdog.begin("Initialize " + name)
+        var handle: OpaquePointer?
+        let serviceError: UnsafeMutablePointer<IdeviceFfiError>?
+        switch appService
+        {
+        case .afc: serviceError = afc_client_new(device, &handle)
+        case .installationProxy: serviceError = installation_proxy_new(device, &handle)
+        }
+        try check(serviceError, stage: name)
+        let client = try required(handle, stage: name)
+        defer
+        {
+            switch appService
+            {
+            case .afc: afc_client_free(client)
+            case .installationProxy: installation_proxy_client_free(client)
+            }
+        }
+
+        watchdog.begin(operation, seconds: timeout)
+        let result = try body(client)
+        watchdog.begin("Close " + name)
+        return result
     }
 
     static func withClassicMisagent<T>(pairingData: Data, watchdog: HotspotWatchdog, operation: String,
